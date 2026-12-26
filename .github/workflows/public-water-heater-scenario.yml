@@ -37,14 +37,15 @@ jobs:
           $proc = Join-Path $out 'simulation'
           New-Item -ItemType Directory -Path $proc -Force | Out-Null
           $model = Join-Path $out $sample.Name
-          $source = [IO.File]::ReadAllText($sample.FullName)
+          $source = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($sample.FullName))
           $old = 'DHWHeater[1] = "Heat Pump"'
           $new = 'DHWHeater[1] = "Small Instantaneous"'
           if ([regex]::Matches($source,[regex]::Escape($old)).Count -ne 1) { throw 'Unexpected reference count' }
           if (!$source.Contains('DHWHeater   "Small Instantaneous"')) { throw 'Missing existing alternate heater object' }
           $variant = $source.Replace($old,$new)
           if ($variant.Replace($new,$old) -ne $source) { throw 'Unexpected extra changes' }
-          [IO.File]::WriteAllText($model,$variant,[Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllBytes($model,[Text.Encoding]::Latin1.GetBytes($variant))
+          if ((Get-FileHash $model -Algorithm SHA256).Hash.ToLower() -ne '925084252690ad5b459f476e6a799490acbc0f2d3a8cdb796cea6967e11cb539') { throw 'Byte-preserving variant mismatch' }
           Write-Output "MODEL_CHANGE: $old -> $new"
           Write-Output "VARIANT_SHA256: $((Get-FileHash $model -Algorithm SHA256).Hash.ToLower())"
           $options = 'Silent,1,ReportGenVerbose,1,LogAnalysisMsgs,1,StoreBEMDetails,1,ModelRpt_ALL,1,SimulationStorage,4,AnalysisStorage,3,ExportHourlyResults_All,1,'
