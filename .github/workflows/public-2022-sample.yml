@@ -1,0 +1,52 @@
+name: Public 2022 residential engine sample
+on:
+  push:
+    paths:
+      - '.github/workflows/public-2022-sample.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sample:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install signed official public 2022 CBECC-Res and run official example
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'CBECC-Res_2022-3.2-SP1_Setup.exe'
+          Invoke-WebRequest -Uri 'https://repository.energy.ca.gov/efficiency-computer-compliance-programs/CBECC-Res_2022-3.2-SP1_Setup.exe' -OutFile $installer -TimeoutSec 180
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '01B91852597D0A3ABB1876F2D63D701BEACC246B9ABE3660C2B35037485BE0BA') { throw 'Installer hash mismatch' }
+          $sig=Get-AuthenticodeSignature $installer
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Bruce A. Wilcox') { throw 'Unexpected signer' }
+          $install = Start-Process -FilePath $installer -ArgumentList '/S' -PassThru
+          if (!$install.WaitForExit(90000)) { Stop-Process -Id $install.Id -Force; throw 'Silent install timeout' }
+          Write-Output "INSTALL_EXIT: $($install.ExitCode)"
+          if ($install.ExitCode -ne 0) { throw 'Installer failed' }
+          $searchRoots = @($env:ProgramFiles,${env:ProgramFiles(x86)},$env:ProgramData,$env:LOCALAPPDATA)
+          $exe = $searchRoots | Where-Object { $_ } | ForEach-Object { Get-ChildItem $_ -Recurse -File -Filter 'CBECC-Res22.exe' -ErrorAction SilentlyContinue } | Select-Object -First 1
+          if (!$exe) { throw 'Installed CBECC-Res22.exe not found' }
+          Write-Output "LEGACY_EXE: $($exe.FullName) SHA256=$((Get-FileHash $exe.FullName -Algorithm SHA256).Hash)"
+          $extract = Join-Path $env:RUNNER_TEMP 'legacy-public-sample-source'
+          & 'C:\Program Files\7-Zip\7z.exe' x $installer "-o$extract" -y | Select-Object -Last 3
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          $sample = Get-ChildItem $extract -Recurse -File -Filter '1storyExample.ribd22' | Select-Object -First 1
+          if (!$sample) { throw 'Expected official public sample not found' }
+          $out=Join-Path $env:RUNNER_TEMP 'public-legacy-run'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $model=Join-Path $out $sample.Name
+          Copy-Item $sample.FullName $model
+          Write-Output "PUBLIC_2022_MODEL_SHA256: $((Get-FileHash $model -Algorithm SHA256).Hash)"
+          # CEC documented legacy command syntax: -pa -nogui, tested here on 2022.
+          $proc=Start-Process -FilePath $exe.FullName -ArgumentList @('-pa','-nogui',('"' + $model + '"')) -WorkingDirectory $exe.DirectoryName -PassThru
+          if (!$proc.WaitForExit(180000)) { Stop-Process -Id $proc.Id -Force; throw 'Legacy public example process timed out' }
+          Write-Output "LEGACY_PROCESS_EXIT: $($proc.ExitCode)"
+          Get-ChildItem $out -Recurse -File | Select-Object -First 100 | ForEach-Object { Write-Output "LEGACY_OUTPUT: $($_.Name) $($_.Length) bytes" }
+          $logs=@(Get-ChildItem $out -Recurse -File -Filter '*.log.csv')
+          if ($logs.Count -eq 0) { throw 'No native summary CSV; do not infer verdict from exit code' }
+          foreach($csv in $logs) {
+            Write-Output "NATIVE_2022_SUMMARY_BEGIN: $($csv.Name)"
+            Get-Content $csv.FullName | Select-Object -First 6
+            Write-Output "NATIVE_2022_SUMMARY_END"
+          }
