@@ -1,0 +1,64 @@
+name: Public water heater scenario
+on:
+  push:
+    paths:
+      - '.github/workflows/public-water-heater-scenario.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scenario:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Download and verify CEC public release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'CBECC_2025.3.0.1_Setup.exe'
+          Invoke-WebRequest -Uri 'https://github.com/california-energy-commission/CBECC/releases/download/2025.3.0.1/CBECC_2025.3.0.1_Setup.exe' -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLower() -ne 'c9c3c78e8c27c038f612eab4fae4e3903a4dee1f97c526312db19c57b450c661') { throw 'Installer SHA-256 mismatch' }
+          $engine = Join-Path $env:RUNNER_TEMP 'cbecc'
+          & 'C:\Program Files\7-Zip\7z.exe' x $installer "-o$engine" -y | Select-Object -Last 6
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+      - name: Generate and run single-edit public scenario
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $engine = Join-Path $env:RUNNER_TEMP 'cbecc'
+          $exe = Join-Path $engine 'CBECC-CLI25.exe'
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne '889c992a449b4a99c6cee34bfded6977ff8bd4a07066e6f1774823382c37e281') { throw 'CLI hash mismatch' }
+          $sample = Get-ChildItem $engine -Recurse -File -Filter '1storyExample.ribd25' | Select-Object -First 1
+          $bem = Get-ChildItem $engine -Recurse -File -Filter 'CAR25 BEMBase.bin' | Select-Object -First 1
+          $rules = Get-ChildItem $engine -Recurse -File -Filter 'CA Res 2025.bin' | Select-Object -First 1
+          $weather = Get-ChildItem $engine -Recurse -Directory -Filter 'EPW25' | Select-Object -First 1
+          if ((Get-FileHash $sample.FullName -Algorithm SHA256).Hash.ToLower() -ne 'bc14f96d88b3d9252d81ab023c6a53c19a6715b1595678c85532f970f711bbb5') { throw 'Public sample hash mismatch' }
+          $out = Join-Path $env:RUNNER_TEMP 'public-water-heater-scenario'
+          $proc = Join-Path $out 'simulation'
+          New-Item -ItemType Directory -Path $proc -Force | Out-Null
+          $model = Join-Path $out $sample.Name
+          $source = [IO.File]::ReadAllText($sample.FullName)
+          $old = 'DHWHeater[1] = "Heat Pump"'
+          $new = 'DHWHeater[1] = "Small Instantaneous"'
+          if ([regex]::Matches($source,[regex]::Escape($old)).Count -ne 1) { throw 'Unexpected reference count' }
+          if (!$source.Contains('DHWHeater   "Small Instantaneous"')) { throw 'Missing existing alternate heater object' }
+          $variant = $source.Replace($old,$new)
+          if ($variant.Replace($new,$old) -ne $source) { throw 'Unexpected extra changes' }
+          [IO.File]::WriteAllText($model,$variant,[Text.UTF8Encoding]::new($false))
+          Write-Output "MODEL_CHANGE: $old -> $new"
+          Write-Output "VARIANT_SHA256: $((Get-FileHash $model -Algorithm SHA256).Hash.ToLower())"
+          $options = 'Silent,1,ReportGenVerbose,1,LogAnalysisMsgs,1,StoreBEMDetails,1,ModelRpt_ALL,1,SimulationStorage,4,AnalysisStorage,3,ExportHourlyResults_All,1,'
+          $arguments = @('-Compliance','-BEMBaseBin',$bem.FullName,'-RulesetBin',$rules.FullName,'-WeatherPath',($weather.FullName.Replace('\','/')+'/'),'-ProcessingPath',($proc.Replace('\','/')+'/'),'-ModelInput',$model,'-OptionsCSV',$options)
+          Push-Location $engine
+          try {
+            & $exe @arguments 2>&1 | Tee-Object -FilePath (Join-Path $out 'cli.log')
+            $exit = $LASTEXITCODE
+          } finally { Pop-Location }
+          Write-Output "CLI exit: $exit (not a compliance verdict)"
+          Get-ChildItem $out -Recurse -File | Where-Object {$_.Extension -in '.pdf','.xml'} | Select-Object Name,Length | Format-Table -AutoSize
+          $summary = Get-ChildItem $out -Recurse -File -Filter '1storyExample.log.csv'
+          if (!$summary -or @($summary).Count -ne 1) { throw 'Native summary not found' }
+          Write-Output 'NATIVE_SUMMARY_BEGIN'
+          Get-Content $summary.FullName
+          Write-Output 'NATIVE_SUMMARY_END'
+          if ($exit -ne 0) { throw "CLI returned $exit; inspect native result and errors" }
