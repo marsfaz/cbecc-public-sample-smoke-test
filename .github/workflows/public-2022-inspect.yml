@@ -1,0 +1,30 @@
+name: Public 2022 CBECC-Res installer inspection
+on:
+  push:
+    paths:
+      - '.github/workflows/public-2022-inspect.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download official public installer and inspect archive only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $uri = 'https://repository.energy.ca.gov/efficiency-computer-compliance-programs/CBECC-Res_2022-3.2-SP1_Setup.exe'
+          $installer = Join-Path $env:RUNNER_TEMP 'CBECC-Res_2022-3.2-SP1_Setup.exe'
+          Invoke-WebRequest -Uri $uri -OutFile $installer -TimeoutSec 180
+          Write-Output "INSTALLER_SHA256: $((Get-FileHash $installer -Algorithm SHA256).Hash)"
+          Write-Output "INSTALLER_SIZE: $((Get-Item $installer).Length)"
+          $sig=Get-AuthenticodeSignature $installer
+          Write-Output "SIGNATURE_STATUS: $($sig.Status)"
+          if ($sig.SignerCertificate) { Write-Output "SIGNER: $($sig.SignerCertificate.Subject)" }
+          $engine = Join-Path $env:RUNNER_TEMP 'cbecc2022'
+          & 'C:\Program Files\7-Zip\7z.exe' x $installer "-o$engine" -y | Select-Object -Last 6
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          Get-ChildItem $engine -Recurse -File | Where-Object { $_.Name -match '(?i)(cbecc.*exe$|\.ribd22x?$|bem\s*base\.bin$|ca res 2022\.bin$|quickstart.*pdf$|user.*manual.*pdf$)' } | Select-Object -First 80 | ForEach-Object { Write-Output "PUBLIC_FILE: $($_.FullName.Substring($engine.Length)) $($_.Length) bytes" }
+          Write-Output 'ARCHIVE_INSPECTED_NO_EXECUTION'
