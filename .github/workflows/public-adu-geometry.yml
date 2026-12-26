@@ -1,0 +1,149 @@
+name: Public ADU native geometry test
+on:
+  push:
+    paths:
+      - '.github/workflows/public-adu-geometry.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-geometry:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download and verify official installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'CBECC_2025.3.0.1_Setup.exe'
+          Invoke-WebRequest -Uri 'https://github.com/california-energy-commission/CBECC/releases/download/2025.3.0.1/CBECC_2025.3.0.1_Setup.exe' -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLower() -ne 'c9c3c78e8c27c038f612eab4fae4e3903a4dee1f97c526312db19c57b450c661') { throw 'Installer SHA-256 mismatch' }
+          $engine = Join-Path $env:RUNNER_TEMP 'cbecc'
+          & 'C:\Program Files\7-Zip\7z.exe' x $installer "-o$engine" -y | Select-Object -Last 6
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+      - name: Generate and run a public sample-only ADU roof variant
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $engine = Join-Path $env:RUNNER_TEMP 'cbecc'
+          $exe = Join-Path $engine 'CBECC-CLI25.exe'
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne '889c992a449b4a99c6cee34bfded6977ff8bd4a07066e6f1774823382c37e281') { throw 'CLI hash mismatch' }
+          $sample = Get-ChildItem $engine -Recurse -File -Filter 'ADUExampleAdditionAlone.ribd25' | Select-Object -First 1
+          $bem = Get-ChildItem $engine -Recurse -File -Filter 'CAR25 BEMBase.bin' | Select-Object -First 1
+          $rules = Get-ChildItem $engine -Recurse -File -Filter 'CA Res 2025.bin' | Select-Object -First 1
+          $weather = Get-ChildItem $engine -Recurse -Directory -Filter 'EPW25' | Select-Object -First 1
+          $script = Join-Path $env:RUNNER_TEMP 'native_geometry.py'
+          @'
+          """Narrow CBECC 2025 native model geometry editor.
+          Uses the official bundled ADU Addition Alone example; preserves unedited bytes.
+          It does not determine project eligibility or create a permit-ready model.
+          """
+          import argparse, hashlib, math, re
+          from pathlib import Path
+          
+          TEMPLATE_SHA = "4de9c38fa19aaffee642cc140fefc72b16d1ba29c0f7997b3e8cb03bd6205513"
+          BLOCK = re.compile(rb'(?ms)^(?!RulesetFilename[ \t])([A-Za-z][A-Za-z0-9]*)[ \t]+"([^"\r\n]+)"[ \t]*\r?\n(.*?)^[ \t]+\.\.[ \t]*\r?$')
+          
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def blocks(data): return list(BLOCK.finditer(data))
+          def locate(data, typ, name):
+              rows=[m for m in blocks(data) if m[1].decode()==typ and m[2].decode('latin1')==name]
+              if len(rows)!=1: raise ValueError(f"Expected one {typ}/{name}, found {len(rows)}")
+              return rows[0]
+          def val(m,key):
+              a=list(re.finditer(rb'(?m)^[ \t]+'+re.escape(key.encode())+rb'[ \t]*=[ \t]*([^\r\n]+)\r?$',m[3]))
+              if len(a)!=1: raise ValueError("Missing or ambiguous property "+key)
+              return a[0].group(1).decode('latin1').strip()
+          def fmt(value):
+              if isinstance(value,str):
+                  if not value or any(c in value for c in ['"', '\r','\n']): raise ValueError("Invalid string")
+                  return ('"'+value+'"').encode('ascii')
+              if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value):
+                  return format(value,'.12g').encode('ascii')
+              raise ValueError("Unsupported property value")
+          def setprop(data,typ,name,key,value,allow_insert=False):
+              m=locate(data,typ,name)
+              rx=rb'(?m)^([ \t]+'+re.escape(key.encode())+rb'[ \t]*=[ \t]*)([^\r\n]+)(\r?)$'
+              a=list(re.finditer(rx,m[3]))
+              if len(a)>1: raise ValueError("Duplicate property "+key)
+              if not a:
+                  if not allow_insert: raise ValueError("Missing property "+key)
+                  body=m[3]+b'   '+key.encode()+b' = '+fmt(value)+b'\r\n'
+              else:
+                  p=a[0];body=m[3][:p.start(2)]+fmt(value)+m[3][p.end(2):]
+              return data[:m.start(3)]+body+data[m.end(3):]
+          def remove(data,typ,name):
+              m=locate(data,typ,name)
+              return data[:m.start()]+data[m.end():]
+          def obj(typ,name,props):
+              if not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*',typ): raise ValueError("Invalid type")
+              return typ.encode()+b'   '+fmt(name)+b'  \r\n'+b''.join(b'   '+k.encode()+b' = '+fmt(v)+b'\r\n' for k,v in props.items())+b'   ..\r\n\r\n'
+          def before(data,typ,name,new):
+              m=locate(data,typ,name);return data[:m.start()]+new+data[m.start():]
+          def after(data,typ,name,new):
+              m=locate(data,typ,name);end=m.end()
+              if data[end:end+1]==b'\n':end+=1
+              return data[:end]+b'\r\n'+new+data[end:]
+          def split_ceiling(data,flat,parts):
+              """Set flat ceiling area and insert cathedral surfaces BEFORE first exterior wall.
+              Uses area convention of the CBECC model, not a sloped 3D area calculation.
+              """
+              if len(parts)!=2: raise ValueError("Exactly two cathedral surfaces required")
+              if min([flat]+[p['area'] for p in parts])<=0: raise ValueError("Nonpositive ceiling area")
+              floor=float(val(locate(data,'Zone','ADU'),'FloorArea'))
+              if not math.isclose(flat+sum(p['area'] for p in parts),floor,abs_tol=0.02): raise ValueError("Ceilings must reconcile with conditioned floor")
+              if any(p['orientation'] not in ('Front','Back','Left','Right') or not 0<p['rise']<=24 or not 0<=p['reflectance']<=1 or not 0<=p['emittance']<=1 for p in parts): raise ValueError("Invalid roof geometry")
+              data=setprop(data,'CeilingBelowAttic','Ceiling','Area',flat)
+              new=b''
+              for i,p in enumerate(parts,1):
+                  cons=p['construction'];locate(data,'Cons',cons)
+                  new+=obj('CathedralCeiling',f'Generated Cathedral {i}',{'Status':'New','IsVerified':0,'Area':p['area'],'RoofRise':p['rise'],'Orientation':p['orientation'],'OrientationValue':{'Front':0,'Left':90,'Back':180,'Right':270}[p['orientation']],'Construction':cons,'RoofSolReflect':p['reflectance'],'RoofEmiss':p['emittance']})
+              return before(data,'ExtWall','ADU Front',new)
+          def public_demo(source):
+              if sha(source)!=TEMPLATE_SHA: raise ValueError('Unexpected official public sample hash')
+              return split_ceiling(source,200,[{'area':100,'rise':5,'orientation':direction,'construction':'R38 Cathedral Ceiling','reflectance':0.2,'emittance':0.85} for direction in ('Front','Back')])
+          if __name__=='__main__':
+              p=argparse.ArgumentParser(description=__doc__);p.add_argument('sample',type=Path);p.add_argument('output',type=Path);a=p.parse_args()
+              if a.output.exists():raise SystemExit("Output exists")
+              result=public_demo(a.sample.read_bytes())
+              a.output.write_bytes(result)
+              print("PUBLIC_VARIANT_SHA256="+sha(result))
+          '@ | Set-Content -Encoding utf8 $script
+          foreach ($case in @('baseline','variant')) {
+            $out = Join-Path $env:RUNNER_TEMP "public-adu-$case"
+            $proc = Join-Path $out 'simulation'
+            New-Item -ItemType Directory -Path $proc -Force | Out-Null
+            $model = Join-Path $out $sample.Name
+            if ($case -eq 'baseline') { Copy-Item $sample.FullName $model } else {
+              python $script $sample.FullName $model
+              if ($LASTEXITCODE -ne 0) { throw 'Geometry generator failed' }
+              if ((Get-FileHash $model -Algorithm SHA256).Hash.ToLower() -ne '1d58939d4021b4f44710f3078b5dbbc739ae2e33725bc0ed0937b30434465070') { throw 'Variant hash mismatch' }
+            }
+            Write-Output "CASE_BEGIN:$case"
+            $options = 'Silent,1,ReportGenVerbose,1,LogAnalysisMsgs,1,StoreBEMDetails,1,ModelRpt_ALL,1,SimulationStorage,4,AnalysisStorage,3,ExportHourlyResults_All,1,'
+            $arguments = @('-Compliance','-BEMBaseBin',$bem.FullName,'-RulesetBin',$rules.FullName,'-WeatherPath',($weather.FullName.Replace('\','/')+'/'),'-ProcessingPath',($proc.Replace('\','/')+'/'),'-ModelInput',$model,'-OptionsCSV',$options)
+            Push-Location $engine
+            try {
+              & $exe @arguments 2>&1 | Tee-Object -FilePath (Join-Path $out 'cli.log')
+              $exit = $LASTEXITCODE
+            } finally { Pop-Location }
+            Write-Output "CLI exit: $exit (not a compliance verdict)"
+            $summary = Get-ChildItem $out -Recurse -File -Filter 'ADUExampleAdditionAlone.log.csv'
+            if (!$summary -or @($summary).Count -ne 1) { throw 'Native summary not found' }
+            Write-Output 'NATIVE_SUMMARY_BEGIN'
+            Get-Content $summary.FullName
+            Write-Output 'NATIVE_SUMMARY_END'
+            $pdf = Get-ChildItem $out -Recurse -File -Filter '*CF1RPRF01E-BEES.pdf' | Select-Object -First 1
+            $xml = Get-ChildItem $out -Recurse -File -Filter '*CF1RPRF01E-BEES.xml' | Select-Object -First 1
+            if ($pdf) {
+              $header = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($pdf.FullName),0,5)
+              Write-Output "PDF_RESULT: $($pdf.Name) $($pdf.Length) bytes header=$header SHA256=$((Get-FileHash $pdf.FullName -Algorithm SHA256).Hash)"
+              if ($header -ne '%PDF-') { throw 'Not a PDF' }
+            } else { Write-Output 'PDF_RESULT: absent' }
+            if ($xml) {
+              [xml]$parsed = Get-Content $xml.FullName -Raw
+              Write-Output "XML_RESULT: $($xml.Name) $($xml.Length) bytes root=$($parsed.DocumentElement.LocalName)"
+            } else { Write-Output 'XML_RESULT: absent' }
+            Write-Output "CASE_END:$case"
+            if ($exit -ne 0) { throw "CLI returned $exit" }
+          }
